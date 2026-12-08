@@ -1,0 +1,6 @@
+{
+  "name": "5e Offline",
+  "description": "High-performance offline WebView wrapper for 5etools with multi-tab management, local WebViewAssetLoader hosting, and background image pack updates.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
