@@ -1,0 +1,122 @@
+name: Build Release APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build 5e Offline Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Fetch latest 5etools release bundle if needed
+        shell: bash
+        run: |
+          BUNDLE_PATH="app/src/main/assets/web_bundle.zip"
+          mkdir -p "$(dirname "$BUNDLE_PATH")"
+          CURRENT_SIZE=0
+          if [ -f "$BUNDLE_PATH" ]; then
+            CURRENT_SIZE=$(wc -c < "$BUNDLE_PATH")
+          fi
+          if [ "$CURRENT_SIZE" -lt 1000000 ]; then
+            echo "Downloading latest 5etools-src release into $BUNDLE_PATH..."
+            ASSET_URL=$(curl -sSfL "https://api.github.com/repos/5etools-mirror-3/5etools-src/releases/latest" \
+              | python3 -c "import sys, json; data = json.load(sys.stdin); print(next(a['browser_download_url'] for a in data['assets'] if a['name'].endswith('.zip')))")
+            curl -sSfL -o "$BUNDLE_PATH" "$ASSET_URL"
+            ls -lh "$BUNDLE_PATH"
+          else
+            echo "Using bundled $BUNDLE_PATH ($CURRENT_SIZE bytes)"
+          fi
+
+      - name: Prepare Release Keystore
+        id: keystore
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KEYSTORE_FILE="${{ github.workspace }}/my-upload-key.jks"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$SECRET_STORE_PASSWORD" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
+            echo "Decoding signing keystore from repository secrets..."
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "No KEYSTORE_BASE64 secret configured; generating ephemeral signing keystore for CI release APK..."
+            GEN_PASS="5etoolsOfflineReleaseKey1"
+            rm -f "$KEYSTORE_FILE"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_FILE" \
+              -alias upload \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$GEN_PASS" \
+              -keypass "$GEN_PASS" \
+              -dname "CN=5e Offline, OU=CI, O=5eOffline, L=Unknown, ST=Unknown, C=DE"
+            echo "KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "STORE_PASSWORD=$GEN_PASS" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=$GEN_PASS" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run Unit Tests
+        run: gradle :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --no-daemon
+
+      - name: Build Release APK
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Rename Release APK
+        shell: bash
+        run: |
+          APK_IN="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_IN" ]; then
+            echo "Release APK not found at $APK_IN"
+            exit 1
+          fi
+          cp "$APK_IN" "app/build/outputs/apk/release/5e-offline-release.apk"
+          ls -lh app/build/outputs/apk/release/
+
+      - name: Upload Release APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 5e-offline-release-apk
+          path: |
+            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/release/5e-offline-release.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/release/5e-offline-release.apk
+          generate_release_notes: true
